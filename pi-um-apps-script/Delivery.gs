@@ -31,7 +31,7 @@ var DV_HEADERS = {
   'Orders': ['เลขออเดอร์', 'วันที่', 'ชื่อลูกค้า', 'เบอร์ผู้รับ', 'วิธีจัดส่ง', 'ชื่อขนส่ง', 'จำนวนกล่อง', 'กล่องที่ถ่ายแล้ว', 'สถานะ JST', 'สถานะงาน', 'คนหยิบ', 'คนบุ๊กรถ', 'เวลาแพ็คเสร็จ', 'เวลาบุ๊ก', 'เวลาส่ง', 'ลิงก์ waybill', 'เลข JST ออนไลน์', 'หมายเหตุ'],
   'Photos': ['เวลา', 'คนส่ง', 'ประเภท', 'เลขออเดอร์', 'เลขกล่อง', 'ลิงก์รูป', 'ความมั่นใจ', 'ข้อความที่อ่านได้'],
   'Carriers': ['ชื่อขนส่ง', 'สาย', 'เบอร์โทร', 'หมายเหตุ'],
-  'JST_Import': ['เลขออเดอร์', 'สถานะ JST', 'ชื่อลูกค้า', 'ขนส่ง', 'เวลาโหลด'],
+  'JST_Import': ['เลขออเดอร์', 'สถานะ JST', 'ชื่อลูกค้า', 'ขนส่ง', 'เวลาโหลด', 'วันที่สแกนออก'],
   'Mask': ['ชื่อจริง', 'รหัส'],
   'Log': ['เวลา', 'คนถาม', 'คำถาม', 'คำตอบ', 'ตอบได้']
 };
@@ -146,6 +146,35 @@ function dvMaskText_(text, map) {
     out = out.replace(re, m.code);
   });
   return out;
+}
+
+/** แปลงวันที่จากไฟล์ JST เป็น yyyy-MM-dd รองรับ 2026-12-14 15:23:13, 14/12/2026 15:23 และ 12/14/2026 (เดือนมาก่อนเมื่อเลขแรกไม่เกิน 12 และเลขสองเกิน 12) */
+function dvDateOnly_(v) {
+  var s = String(v === null || v === undefined ? '' : v).trim(), m;
+  var p = function (n) { return ('0' + n).slice(-2); };
+  if ((m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})/))) return m[1] + '-' + p(m[2]) + '-' + p(m[3]);
+  if ((m = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})/))) {
+    var d = Number(m[1]), mo = Number(m[2]);
+    if (mo > 12 && d <= 12) { var t = d; d = mo; mo = t; }
+    return m[3] + '-' + p(mo) + '-' + p(d);
+  }
+  return '';
+}
+
+/** ขนส่งที่ไม่อยู่ในขอบเขตงานตัวแทน/Lalamove (ติดตามใน JST เองได้) */
+function dvIsParcelCarrier_(name) {
+  return /flash|kerry|j&t|jt express|spx|shopee|lazada|lex|tiktok|ไปรษณีย์|thailand post|ems|best express|ninja|dhl/i.test(String(name || ''));
+}
+
+/**
+ * ออเดอร์ที่ JST สแกนออกวันนี้แล้ว แต่ไม่มีรูป label ในระบบ
+ * jstRows = [{obj}] จากแท็บ JST_Import, knownNos = {เลขออเดอร์: true}
+ */
+function dvJstNoPhoto_(jstRows, knownNos, today, packedStatus) {
+  return jstRows.filter(function (r) {
+    var o = r.obj;
+    return o['สถานะ JST'] === packedStatus && o['วันที่สแกนออก'] === today && !dvIsParcelCarrier_(o['ขนส่ง']) && !knownNos[dvDigits_(o['เลขออเดอร์'])];
+  });
 }
 
 function dvOrderNos_(s) { return (String(s || '').match(/\d{5,}/g) || []); }
@@ -524,18 +553,30 @@ function deliveryTick_() {
   }
 }
 
+/** ออเดอร์ที่ JST สแกนออกวันนี้แต่ไม่มีรูป ใช้ได้เฉพาะเมื่อไฟล์ JST เป็นของวันนี้ คืน { rows, asOf } */
+function dvJstGap_() {
+  var asOf = PROP.getProperty('DV_JST_AS_OF') || '', today = dvToday_();
+  if (asOf.substring(0, 10) !== today) return { rows: [], asOf: '' };
+  var known = {};
+  dvRows_('Orders').forEach(function (r) { known[dvDigits_(r.obj['เลขออเดอร์'])] = true; });
+  return { rows: dvJstNoPhoto_(dvRows_('JST_Import'), known, today, DV.JST_PACKED), asOf: asOf.substring(11) };
+}
+
 /** เตือนรอบเดียว เฉพาะเมื่อเปิดเตือนและมีงานค้าง (ใช้โควตา push 1 ข้อความต่อสมาชิก) */
 function dvRemind_() {
   var gid = PROP.getProperty('DELIVERY_GROUP_ID');
   if (!gid || PROP.getProperty('DELIVERY_REMIND') !== 'Y') return;
   var open = dvOpenOrders_().filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.WAIT_BOOK || r.obj['สถานะงาน'] === DV.ST.PACKING; });
-  if (!open.length) return;
+  var gap = { rows: [], asOf: '' };
+  try { gap = dvJstGap_(); } catch (e) { console.error('jst gap: ' + e); }
+  if (!open.length && !gap.rows.length) return;
   var wait = open.filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.WAIT_BOOK; });
   var pack = open.filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.PACKING; });
-  var t = 'เตือน ' + DV.REMIND_AT + ' งานที่ยังไม่บุ๊กรถ ' + open.length + ' ออเดอร์';
+  var t = 'เตือน ' + DV.REMIND_AT + (open.length ? ' งานที่ยังไม่บุ๊กรถ ' + open.length + ' ออเดอร์' : ' งานจัดส่งที่ต้องตรวจ');
   if (wait.length) t += '\nแพ็คเสร็จ รอบุ๊กรถ\n' + wait.slice(0, 25).map(function (r) { return '- ' + dvLine_(r.obj); }).join('\n');
   if (pack.length) t += '\nถ่ายรูปยังไม่ครบกล่อง\n' + pack.slice(0, 15).map(function (r) { return '- ' + dvLine_(r.obj); }).join('\n');
-  t += '\nบุ๊กแล้วพิมพ์ "พี่อั้ม บุ๊กแล้ว ทั้งหมด"';
+  if (gap.rows.length) t += '\nJST สแกนออกแล้ว แต่ยังไม่เห็นรูป label ในกลุ่ม (ข้อมูล JST ณ ' + gap.asOf + ' น.)\n' + gap.rows.slice(0, 15).map(function (r) { return '- ' + r.obj['เลขออเดอร์'] + ' ' + r.obj['ชื่อลูกค้า'] + ' ขนส่ง ' + r.obj['ขนส่ง']; }).join('\n') + '\nรบกวนถ่ายรูป label ทุกกล่องส่งเข้ากลุ่ม';
+  if (open.length) t += '\nบุ๊กแล้วพิมพ์ "พี่อั้ม บุ๊กแล้ว ทั้งหมด"';
   push_(gid, [dvSay_(t)]);
 }
 
@@ -545,6 +586,8 @@ function dvDailySummary_() {
   var todays = all.filter(function (r) { return r.obj['วันที่'] === today; });
   var open = all.filter(function (r) { return r.obj['สถานะงาน'] && r.obj['สถานะงาน'] !== DV.ST.SENT; });
   var needJst = all.filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.SENT && r.obj['สถานะ JST'] === DV.JST_PACKED; });
+  var gap = { rows: [], asOf: '' };
+  try { gap = dvJstGap_(); } catch (e) { console.error('jst gap: ' + e); }
   var boxes = 0;
   todays.forEach(function (r) { boxes += Number(r.obj['จำนวนกล่อง']) || dvBoxList_(r.obj['กล่องที่ถ่ายแล้ว']).length; });
   var row = function (r) { var o = r.obj; return '| ' + [o['เลขออเดอร์'], o['วันที่'], o['ชื่อลูกค้า'], o['ชื่อขนส่ง'], o['จำนวนกล่อง'], o['สถานะงาน'], o['สถานะ JST'], o['คนบุ๊กรถ']].join(' | ') + ' |'; };
@@ -554,6 +597,7 @@ function dvDailySummary_() {
     '- งานค้าง (ยังไม่ปิด) ' + open.length + ' ออเดอร์\n' +
     '- ส่งแล้วแต่ JST ยังไม่เป็น "' + DV.JST_SENT + '" ' + needJst.length + ' ออเดอร์ (ต้องมีคนกดใน JST)\n' +
     '- ข้อมูล JST ล่าสุดจากไฟล์: ' + (PROP.getProperty('DV_JST_FILE_NAME') || 'ยังไม่มีไฟล์') + '\n\n' +
+    '## JST สแกนออกวันนี้แต่ไม่มีรูป label (ข้อมูล JST ณ ' + (gap.asOf || 'ไม่มีไฟล์ของวันนี้') + ')\n\n' + (gap.rows.length ? gap.rows.map(function (r) { return '- ' + r.obj['เลขออเดอร์'] + ' ' + r.obj['ชื่อลูกค้า'] + ' ขนส่ง ' + r.obj['ขนส่ง']; }).join('\n') : 'ไม่มี') + '\n\n' +
     '## งานค้าง\n\n' + (open.length ? head + open.map(row).join('\n') : 'ไม่มี') + '\n\n' +
     '## ต้องกด "' + DV.JST_SENT + '" ใน JST\n\n' + (needJst.length ? head + needJst.slice(-100).map(row).join('\n') : 'ไม่มี') + '\n';
   var inbox = DriveApp.getFolderById(PROP.getProperty('INBOX_ID'));
@@ -593,17 +637,18 @@ function dvImportJst_() {
     var st = String(table[i][cols.status] || '').trim();
     if (byOrder[no] !== undefined) continue; // ไฟล์เป็นระดับรายการสินค้า หนึ่งออเดอร์มีหลายแถว
     byOrder[no] = st;
-    out.push([no, st, cols.customer >= 0 ? table[i][cols.customer] : '', cols.carrier >= 0 ? table[i][cols.carrier] : '', loaded]);
+    out.push([no, st, cols.customer >= 0 ? table[i][cols.customer] : '', cols.carrier >= 0 ? table[i][cols.carrier] : '', loaded, cols.shipped >= 0 ? dvDateOnly_(table[i][cols.shipped]) : '']);
   }
   var sh = dvSheet_('JST_Import');
   if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, DV_HEADERS['JST_Import'].length).clearContent();
-  if (out.length) sh.getRange(2, 1, out.length, 5).setValues(out);
+  if (out.length) sh.getRange(2, 1, out.length, 6).setNumberFormat('@').setValues(out);
 
   dvRows_('Orders').forEach(function (r) {
     var st2 = byOrder[dvDigits_(r.obj['เลขออเดอร์'])];
     if (st2 && st2 !== r.obj['สถานะ JST']) dvUpdate_('Orders', r.index, { 'สถานะ JST': st2 });
   });
-  PROP.setProperty('DV_JST_FILE_NAME', latest.getName() + ' (' + out.length + ' แถว โหลด ' + loaded + ')');
+  PROP.setProperty('DV_JST_FILE_NAME', latest.getName() + ' (' + out.length + ' ออเดอร์ โหลด ' + loaded + ')');
+  PROP.setProperty('DV_JST_AS_OF', Utilities.formatDate(latest.getLastUpdated(), CONFIG.TZ, 'yyyy-MM-dd HH:mm'));
 }
 
 /** หาคอลัมน์จากคำในหัวตาราง */
@@ -617,7 +662,8 @@ function dvJstColumns_(header) {
     // ไฟล์ AllLiteDetailOrder มี 2 คอลัมน์: สถานะคำสั่งซื้อ และ สถานะขนส่ง (ตัวหลังคือที่ค้าง "รอขนส่งสแกนรับ")
     status: find(['สถานะขนส่ง', 'สถานะออเดอร์', 'สถานะคำสั่งซื้อ', 'สถานะ', 'Status']),
     customer: find(['ชื่อผู้ซื้อ', 'ชื่อผู้รับ', 'ผู้รับ', 'ชื่อลูกค้า']),
-    carrier: find(['บริษัทขนส่ง', 'ขนส่ง'])
+    carrier: find(['บริษัทขนส่ง', 'ขนส่ง']),
+    shipped: find(['วันที่จัดส่ง'])
   };
 }
 
