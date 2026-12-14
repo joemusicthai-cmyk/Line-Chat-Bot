@@ -19,7 +19,7 @@
 
 var DV = {
   REMIND_AT: '13:00',        // เวลาเตือนบุ๊กรถ
-  SUMMARY_AT: '16:45',       // เวลาเขียนสรุปรายวัน
+  SUMMARY_AT: '17:30',       // เวลาเขียนสรุปรายวัน
   SHEET_NAME: 'พี่อั้ม Delivery 2027',
   JST_FOLDER: '05_ไฟล์JSTจากJASPER',
   ST: { PACKING: 'รอแพ็คครบ', WAIT_BOOK: 'รอบุ๊กรถ', BOOKED: 'บุ๊กรถแล้ว', SENT: 'ส่งแล้ว' },
@@ -547,7 +547,7 @@ function deliveryTick_() {
     PROP.setProperty('DV_REMINDED', today);
     dvRemind_();
   }
-  if (dow !== 7 && hhmm >= DV.SUMMARY_AT && hhmm < '17:30' && PROP.getProperty('DV_SUMMARIZED') !== today) {
+  if (dow !== 7 && hhmm >= DV.SUMMARY_AT && hhmm < '18:30' && PROP.getProperty('DV_SUMMARIZED') !== today) {
     PROP.setProperty('DV_SUMMARIZED', today);
     dvDailySummary_();
   }
