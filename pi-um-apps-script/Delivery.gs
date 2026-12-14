@@ -544,7 +544,7 @@ function dvDailySummary_() {
   var today = dvToday_(), all = dvRows_('Orders');
   var todays = all.filter(function (r) { return r.obj['วันที่'] === today; });
   var open = all.filter(function (r) { return r.obj['สถานะงาน'] && r.obj['สถานะงาน'] !== DV.ST.SENT; });
-  var needJst = all.filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.SENT && r.obj['สถานะ JST'] !== DV.JST_SENT && r.obj['สถานะ JST'] !== 'ปิดแล้ว'; });
+  var needJst = all.filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.SENT && r.obj['สถานะ JST'] === DV.JST_PACKED; });
   var boxes = 0;
   todays.forEach(function (r) { boxes += Number(r.obj['จำนวนกล่อง']) || dvBoxList_(r.obj['กล่องที่ถ่ายแล้ว']).length; });
   var row = function (r) { var o = r.obj; return '| ' + [o['เลขออเดอร์'], o['วันที่'], o['ชื่อลูกค้า'], o['ชื่อขนส่ง'], o['จำนวนกล่อง'], o['สถานะงาน'], o['สถานะ JST'], o['คนบุ๊กรถ']].join(' | ') + ' |'; };
@@ -591,6 +591,7 @@ function dvImportJst_() {
     var no = dvDigits_(table[i][cols.order]);
     if (!no) continue;
     var st = String(table[i][cols.status] || '').trim();
+    if (byOrder[no] !== undefined) continue; // ไฟล์เป็นระดับรายการสินค้า หนึ่งออเดอร์มีหลายแถว
     byOrder[no] = st;
     out.push([no, st, cols.customer >= 0 ? table[i][cols.customer] : '', cols.carrier >= 0 ? table[i][cols.carrier] : '', loaded]);
   }
@@ -613,8 +614,9 @@ function dvJstColumns_(header) {
   };
   return {
     order: find(['หมายเลขออเดอร์ภายใน', 'ออเดอร์ภายใน', 'เลขที่ออเดอร์ภายใน', 'InternalOrder', 'Order#']),
-    status: find(['สถานะออเดอร์', 'สถานะคำสั่งซื้อ', 'สถานะ', 'Status']),
-    customer: find(['ชื่อผู้รับ', 'ผู้รับ', 'ชื่อลูกค้า', 'ตัวแทนจำหน่าย']),
+    // ไฟล์ AllLiteDetailOrder มี 2 คอลัมน์: สถานะคำสั่งซื้อ และ สถานะขนส่ง (ตัวหลังคือที่ค้าง "รอขนส่งสแกนรับ")
+    status: find(['สถานะขนส่ง', 'สถานะออเดอร์', 'สถานะคำสั่งซื้อ', 'สถานะ', 'Status']),
+    customer: find(['ชื่อผู้ซื้อ', 'ชื่อผู้รับ', 'ผู้รับ', 'ชื่อลูกค้า']),
     carrier: find(['บริษัทขนส่ง', 'ขนส่ง'])
   };
 }
