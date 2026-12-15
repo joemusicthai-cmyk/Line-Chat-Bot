@@ -236,10 +236,10 @@ function dvLine_(o) {
 function dvModel_() { return PROP.getProperty('GEMINI_MODEL') || 'gemini-3.8-flash'; }
 
 /** parts = รายการ part ของ Gemini. json=true ให้ตอบเป็น JSON. คืนข้อความ หรือ null */
-function dvGemini_(parts, json) {
+function dvGemini_(parts, json, temp) {
   var key = PROP.getProperty('GEMINI_API_KEY');
   if (!key) return null;
-  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: 0 } };
+  var body = { contents: [{ role: 'user', parts: parts }], generationConfig: { temperature: temp || 0 } };
   if (json) body.generationConfig.responseMimeType = 'application/json';
   var res = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + dvModel_() + ':generateContent', {
     method: 'post', contentType: 'application/json', headers: { 'x-goog-api-key': key }, muteHttpExceptions: true,
@@ -680,6 +680,26 @@ function dvCarrierPickBubble_(o) {
 }
 
 /** ผลของการกดปุ่ม แยกออกมาให้ทดสอบได้: คืน { update, text, card, extra } */
+/** การ์ดยืนยันยกเลิกออเดอร์ */
+function dvCancelConfirmBubble_(o) {
+  return { type: 'bubble',
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
+      dvTxt_('ยืนยันยกเลิก Order ' + o['เลขออเดอร์'], { weight: 'bold', size: 'md' }),
+      dvTxt_(o['ชื่อลูกค้า']),
+      dvTxt_('รายการนี้จะถูกปิด รูปที่ถ่ายไว้ไม่ถูกนับ ต้องถ่ายรูป label ใหม่เพื่อสร้างรายการใหม่', { color: '#555555' })
+    ] },
+    footer: { type: 'box', layout: 'vertical', contents: [dvBtn_('ยืนยันยกเลิก', dvPb_('cancelok', o['เลขออเดอร์']), 'primary', 'ยืนยันยกเลิก Order ' + o['เลขออเดอร์'])] } };
+}
+
+/** การ์ดยืนยันงานหลายออเดอร์ (v1.3) act: sentm = ปิดงานส่งแล้ว, bookm = บุ๊กรถแล้ว */
+function dvMultiConfirmBubble_(act, nos) {
+  var sent = act === 'sentm', title = sent ? 'ยืนยันปิดงานว่าส่งแล้ว' : 'ยืนยันว่าบุ๊กรถแล้ว';
+  var lines = nos.map(function (no) { var r = dvFindOrder_(no); return dvTxt_(r ? dvLine_(r.obj) : no); });
+  return { type: 'bubble',
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [dvTxt_(title + ' ' + nos.length + ' ออเดอร์', { weight: 'bold', size: 'md' })].concat(lines) },
+    footer: { type: 'box', layout: 'vertical', contents: [dvBtn_(sent ? 'ยืนยันส่งแล้ว' : 'ยืนยันบุ๊กรถแล้ว', dvPb_(act, '', nos.join(',')), 'primary', title + ' ' + nos.join(', '))] } };
+}
+
 function dvPostbackPlan_(act, o, arg, name, nowStr) {
   var st = o['สถานะงาน'], no = o['เลขออเดอร์'];
   if (st === DV.ST.CANCEL) return { text: 'Order ' + no + ' ถูกยกเลิกไปแล้วครับ ถ่ายรูป label ใหม่เพื่อสร้างรายการใหม่' };
@@ -704,6 +724,13 @@ function deliveryPostback_(ev, grp, name) {
   if (!p) return null;
   if (!dvReady_() || grp.id !== PROP.getProperty('DELIVERY_GROUP_ID')) return [text_('ปุ่มนี้ใช้ได้ในกลุ่มคลังเท่านั้นครับ')];
   if (p.act === 'list') return dvOpenMessages_();
+  if (p.act === 'sentm' || p.act === 'bookm') {
+    var openNos = dvOpenOrders_().map(function (r) { return dvDigits_(r.obj['เลขออเดอร์']); });
+    var nosM = dvOrderNos_(p.arg).filter(function (n) { return openNos.indexOf(n) >= 0; });
+    if (!nosM.length) return [text_('รายการนี้ถูกปิดไปแล้วครับ')];
+    var rm = dvCommand_((p.act === 'sentm' ? 'ส่งแล้ว ' : 'บุ๊กแล้ว ') + nosM.join(' '), name, (ev.source && ev.source.userId) || '');
+    return [dvSay_(rm || 'บันทึกไม่สำเร็จครับ')];
+  }
 
   var out = null;
   withLock_(function () {
@@ -715,13 +742,7 @@ function deliveryPostback_(ev, grp, name) {
     if (!closed && p.act === 'box') { out = [dvFlex_('เลือกจำนวนลัง Order ' + o['เลขออเดอร์'], dvBoxPickBubble_(o))]; return; }
     if (!closed && p.act === 'car') { out = [dvFlex_('เลือกขนส่ง Order ' + o['เลขออเดอร์'], dvCarrierPickBubble_(o))]; return; }
     if (!closed && p.act === 'cancel') {
-      out = [dvFlex_('ยืนยันยกเลิก Order ' + o['เลขออเดอร์'], { type: 'bubble',
-        body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
-          dvTxt_('ยืนยันยกเลิก Order ' + o['เลขออเดอร์'], { weight: 'bold', size: 'md' }),
-          dvTxt_(o['ชื่อลูกค้า']),
-          dvTxt_('รายการนี้จะถูกปิด รูปที่ถ่ายไว้ไม่ถูกนับ ต้องถ่ายรูป label ใหม่เพื่อสร้างรายการใหม่', { color: '#555555' })
-        ] },
-        footer: { type: 'box', layout: 'vertical', contents: [dvBtn_('ยืนยันยกเลิก', dvPb_('cancelok', o['เลขออเดอร์']), 'primary', 'ยืนยันยกเลิก Order ' + o['เลขออเดอร์'])] } })];
+      out = [dvFlex_('ยืนยันยกเลิก Order ' + o['เลขออเดอร์'], dvCancelConfirmBubble_(o))];
       return;
     }
     if (!closed && p.act === 'carn') {

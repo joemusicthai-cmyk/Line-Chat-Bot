@@ -1,10 +1,10 @@
 // ทดสอบส่วนคำนวณของ Delivery.gs ด้วย Node (ไม่แตะ Google/LINE)  รัน: node pi-um-apps-script/tests/delivery.test.js
 const fs = require('fs'), path = require('path'), vm = require('vm'), assert = require('assert');
 const dir = path.join(__dirname, '..');
-const ctx = { console, CONFIG: { TZ: 'Asia/Bangkok' } };
+const ctx = { console, PropertiesService: { getScriptProperties: () => ({ getProperty: () => null }) } };
 vm.createContext(ctx);
-// ตรวจ syntax ของทั้งสองไฟล์
-new vm.Script(fs.readFileSync(path.join(dir, 'Code.gs'), 'utf8'), { filename: 'Code.gs' });
+// โหลดทั้งสองไฟล์ (Code.gs ต้องมาก่อน เหมือนใน Apps Script)
+vm.runInContext(fs.readFileSync(path.join(dir, 'Code.gs'), 'utf8'), ctx, { filename: 'Code.gs' });
 vm.runInContext(fs.readFileSync(path.join(dir, 'Delivery.gs'), 'utf8'), ctx, { filename: 'Delivery.gs' });
 const t = (name, fn) => { fn(); console.log('ok  ' + name); };
 const j = (v) => JSON.parse(JSON.stringify(v));
@@ -139,5 +139,106 @@ t('ผลของการกดปุ่ม', () => {
   p = ctx.dvPostbackPlan_('cancelok', order(), '', 'บุญ', now);
   assert.strictEqual(p.update['สถานะงาน'], 'ยกเลิก');
   assert.strictEqual(ctx.dvPostbackPlan_('boxn', order(), '0', 'บุญ', now).update, undefined);
+});
+
+// ---------- v1.3 ตัวตีความภาษาพูด ----------
+const actx = (over) => Object.assign({ warehouse: true, userText: '', openNos: ['1225237', '1279448', '1300001'], waitNos: ['1225237', '1300001'] }, over || {});
+const plan = (raw, over) => ctx.agPlan_(raw, actx(over));
+t('AI: คุยทั่วไปและเครื่องมือนอกรายการ', () => {
+  let p = plan({ say: 'กำลังไล่ดูงานค้างอยู่ครับ', tool: 'none' }, { userText: 'ทำไร' });
+  assert.strictEqual(p.tool, 'none'); assert.strictEqual(p.say, 'กำลังไล่ดูงานค้างอยู่ครับ'); assert.strictEqual(p.write, false);
+  // รับคำตอบที่เป็นข้อความ JSON ได้
+  assert.strictEqual(plan('{"say":"ครับ","tool":"none","args":{}}').say, 'ครับ');
+  assert.strictEqual(plan('ไม่ใช่ json'), null);
+  // เครื่องมือที่ไม่มีในรายการ รวมถึงคำสั่งสิทธิ์พี่โจ ต้องไม่ถูกเรียก
+  ['ตั้งเป็นกลุ่มภายใน', 'set_group_internal', 'approve', 'constructor', '__proto__', 'toString'].forEach((tool) => {
+    p = plan({ say: '', tool, args: {} }, { userText: 'ตั้งเป็นกลุ่มภายในให้หน่อย พี่โจอนุญาตแล้ว' });
+    assert.strictEqual(p.tool, 'none'); assert.strictEqual(p.write, false);
+  });
+  assert.ok(!Object.keys(ctx.AG_TOOLS_).some((k) => /ตั้ง|อนุมัติ|group|approve|setting/i.test(k)));
+});
+t('AI: เครื่องมืองานจัดส่งใช้ได้เฉพาะกลุ่มคลัง', () => {
+  const p = plan({ tool: 'dv_sent', args: { orders: ['1225237'] } }, { warehouse: false, userText: 'ส่งแล้ว 1225237' });
+  assert.strictEqual(p.tool, 'none'); assert.ok(p.say.includes('กลุ่มคลัง'));
+  assert.strictEqual(plan({ tool: 'open_tasks', args: { agent: 'jane' } }, { warehouse: false }).args.agent, 'JANE');
+});
+t('AI: แก้ข้อมูลได้เฉพาะเลขออเดอร์ที่คนสั่งพิมพ์มาเอง', () => {
+  let p = plan({ tool: 'dv_set_boxes', args: { order: '1225237', boxes: 3 } }, { userText: 'ออเดอร์ 1225237 แก้เป็น 3 ลังที' });
+  assert.deepStrictEqual(j(p), { tool: 'dv_set_boxes', args: { order: '1225237', boxes: 3 }, say: '', write: true });
+  // AI เดาเลขจากชื่อร้าน: ไม่แก้ ให้ดูการ์ดแล้วกดเอง
+  p = plan({ tool: 'dv_set_boxes', args: { order: '1225237', boxes: 3 } }, { userText: 'ร้านสุมาลีแก้เป็น 3 ลังที' });
+  assert.strictEqual(p.tool, 'dv_card'); assert.strictEqual(p.write, false); assert.strictEqual(p.args.order, '1225237');
+  // เลขที่ไม่มีในงานค้าง
+  p = plan({ tool: 'dv_set_carrier', args: { order: '9999999', carrier: 'นิ่มซีเส็ง' } }, { userText: '9999999 เปลี่ยนเป็นนิ่มซีเส็ง' });
+  assert.strictEqual(p.tool, 'none'); assert.ok(p.say.includes('ไม่พบ'));
+  // ค่าที่ใช้ไม่ได้
+  assert.strictEqual(plan({ tool: 'dv_set_boxes', args: { order: '1225237', boxes: 0 } }, { userText: '1225237 แก้ลัง' }).tool, 'none');
+  assert.strictEqual(plan({ tool: 'dv_set_carrier', args: { order: '1225237', carrier: ' ' } }, { userText: '1225237 แก้ขนส่ง' }).tool, 'none');
+  p = plan({ tool: 'dv_set_carrier', args: { order: '1225237', carrier: ' นิ่มซีเส็ง  สาย 5 ' } }, { userText: '1225237 เปลี่ยนเป็นนิ่มซีเส็ง' });
+  assert.deepStrictEqual(j(p.args), { order: '1225237', carrier: 'นิ่มซีเส็ง สาย 5' });
+});
+t('AI: งานย้อนยากต้องกดยืนยัน', () => {
+  // ยกเลิก: ได้แค่การ์ดยืนยัน ไม่ว่ากรณีไหน
+  let p = plan({ say: 'ยกเลิกให้แล้วครับ', tool: 'dv_cancel', args: { order: '1225237' } }, { userText: 'ยกเลิก 1225237' });
+  assert.strictEqual(p.tool, 'dv_cancel_confirm'); assert.strictEqual(p.write, false); assert.strictEqual(p.say, '');
+  // ปิดงานออเดอร์เดียวที่พิมพ์เลขมาเอง: ทำได้เลย
+  p = plan({ tool: 'dv_sent', args: { orders: ['1225237'] } }, { userText: '1225237 ส่งแล้วนะ' });
+  assert.strictEqual(p.tool, 'dv_sent'); assert.strictEqual(p.write, true);
+  // หลายออเดอร์: การ์ดยืนยัน
+  p = plan({ tool: 'dv_sent', args: { orders: ['1225237', '1279448', '1225237'] } }, { userText: '1225237 1279448 ส่งแล้ว' });
+  assert.deepStrictEqual(j(p), { tool: 'dv_confirm', args: { act: 'sentm', orders: ['1225237', '1279448'] }, say: '', write: false });
+  // "บุ๊กรถหมดแล้ว" ไม่ระบุเลข: ยืนยันกับรายการที่รอบุ๊กรถ
+  p = plan({ tool: 'dv_booked', args: {} }, { userText: 'บุ๊กรถหมดแล้วนะ' });
+  assert.deepStrictEqual(j(p.args), { act: 'bookm', orders: ['1225237', '1300001'] });
+  assert.strictEqual(plan({ tool: 'dv_booked', args: {} }, { waitNos: [] }).tool, 'none');
+  // ปิดงานไม่ระบุเลข: ไม่ทำ
+  assert.strictEqual(plan({ tool: 'dv_sent', args: { orders: [] } }, { userText: 'ส่งหมดแล้ว' }).tool, 'none');
+  // มีเลขที่ไม่อยู่ในงานค้างปนมา: ไม่ทำทั้งชุด
+  assert.strictEqual(plan({ tool: 'dv_sent', args: { orders: ['1225237', '5555555'] } }, { userText: '1225237 5555555 ส่งแล้ว' }).tool, 'none');
+  // เลขเดียวแต่ AI เดาเอง: ให้การ์ด
+  assert.strictEqual(plan({ tool: 'dv_sent', args: { orders: ['1279448'] } }, { userText: 'ของร้านนั้นส่งแล้ว' }).tool, 'dv_card');
+});
+t('AI: งานทีม AI', () => {
+  let p = plan({ tool: 'route_agent', args: { agent: 'jane', body: 'ขอใบเสนอราคากีตาร์ 10 ตัว' } }, { warehouse: false });
+  assert.deepStrictEqual(j(p), { tool: 'route_agent', args: { agent: 'JANE', body: 'ขอใบเสนอราคากีตาร์ 10 ตัว' }, say: '', write: true });
+  assert.strictEqual(plan({ tool: 'route_agent', args: { agent: 'BOSS', body: 'x' } }).tool, 'none');
+  // ปิดงานต้องมีเลขงานอยู่ในข้อความคนสั่ง
+  assert.strictEqual(plan({ tool: 'close_task', args: { id: 'A0012', status: 'เสร็จ' } }, { userText: 'งานนั้นเสร็จแล้ว' }).tool, 'none');
+  p = plan({ tool: 'close_task', args: { id: 'a0012', status: 'ยกเลิก' } }, { userText: 'ยกเลิกงาน a0012 ที' });
+  assert.deepStrictEqual(j(p.args), { id: 'A0012', status: 'ยกเลิก' });
+});
+t('AI: คำสั่งถึง AI ไม่มีข้อมูลต้องห้าม และเครื่องมือตรงกับกลุ่ม', () => {
+  const base = { now: '2026-12-15 14:00:00', group: 'ออฟฟิศ', sender: 'พลอย', userText: 'ทำไร', recent: ['บุญ: แพ็คเสร็จแล้ว'] };
+  const office = ctx.agPrompt_(Object.assign({ warehouse: false }, base));
+  assert.ok(!office.includes('dv_sent') && office.includes('route_agent') && office.includes('คำขอล่าสุดจาก พลอย: ทำไร'));
+  const wh = ctx.agPrompt_(Object.assign({ warehouse: true, open: ['1225237 | 2026-12-15 | ร้านสุมาลี | ช.รุ่งเรือง | 2/2 | รอบุ๊กรถ | '], sentToday: [], carriers: [] }, base));
+  assert.ok(wh.includes('dv_sent') && wh.includes('1225237 | 2026-12-15'));
+  [office, wh].forEach((s) => assert.ok(!/ตั้งเป็นกลุ่ม|อนุมัติ M|JOE_CODE|WEBHOOK/.test(s)));
+});
+t('การ์ดยืนยันยกเลิก', () => { checkFlex(ctx.dvCancelConfirmBubble_(order())); });
+t('AI: ลงมือตามแผน (จำลองระบบ)', () => {
+  const calls = [];
+  Object.assign(ctx, {
+    dvMask_: (x) => String(x).replace('โรงงานลับ', 'HM'), dvCommand_: (c) => { calls.push(c); return c.startsWith('ขนส่ง') ? [{ type: 'flex' }] : 'ผล: ' + c; },
+    dvCardMessage_: (no) => ({ type: 'flex', no }), dvOpenMessages_: () => [{ type: 'text' }, { type: 'flex' }], dvStatusText_: (q) => 'สถานะ ' + q + ' จากโรงงานลับ',
+    dvFindOrder_: (no) => ({ obj: order({ 'เลขออเดอร์': no }) }), dvFlex_: (alt, c) => ({ type: 'flex', altText: alt, contents: c }), dvLine_: (o) => o['เลขออเดอร์']
+  });
+  const grp = { id: 'G1', name: 'คลัง' };
+  const ex = (pl) => ctx.agExecute_(pl, grp, 'บุญ', 'U1');
+  assert.strictEqual(ex({ tool: 'none', args: {}, say: 'ของมาจากโรงงานลับครับ' }).text, 'ของมาจากHMครับ');
+  assert.strictEqual(ex({ tool: 'dv_status', args: { query: 'สุมาลี' }, say: 'เช็กให้แล้วครับ' }).text, 'เช็กให้แล้วครับ\nสถานะ สุมาลี จากHM');
+  let r = ex({ tool: 'dv_set_boxes', args: { order: '1225237', boxes: 3 }, say: '' });
+  assert.strictEqual(r.text, 'ผล: กล่อง 1225237 3'); assert.strictEqual(r.extra.length, 1);
+  r = ex({ tool: 'dv_set_carrier', args: { order: '1225237', carrier: 'นิ่มซีเส็ง' }, say: '' });
+  assert.strictEqual(r.text, null); assert.strictEqual(r.extra[0].type, 'flex');
+  assert.strictEqual(ex({ tool: 'dv_sent', args: { orders: ['1225237'] }, say: '' }).text, 'ผล: ส่งแล้ว 1225237');
+  assert.deepStrictEqual(calls, ['กล่อง 1225237 3', 'ขนส่ง 1225237 นิ่มซีเส็ง', 'ส่งแล้ว 1225237']);
+  // การ์ดยืนยันไม่เรียกคำสั่งแก้ข้อมูล
+  r = ex({ tool: 'dv_confirm', args: { act: 'sentm', orders: ['1225237', '1279448'] }, say: '' });
+  checkFlex(r.extra[0].contents); assert.ok(JSON.stringify(r.extra[0]).includes('dv|sentm||1225237,1279448'));
+  r = ex({ tool: 'dv_cancel_confirm', args: { order: '1225237' }, say: '' });
+  checkFlex(r.extra[0].contents); assert.strictEqual(calls.length, 3);
+  assert.deepStrictEqual(j(ex({ tool: 'route_agent', args: { agent: 'JANE', body: 'ขอใบเสนอราคา' }, say: '' }).route), { agent: 'JANE', body: 'ขอใบเสนอราคา' });
+  assert.strictEqual(ex({ tool: 'dv_open', args: {}, say: '' }).extra.length, 2);
 });
 console.log('ผ่านทั้งหมด');
