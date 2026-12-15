@@ -7,6 +7,7 @@
  *   2. จุดเชื่อมงาน Delivery กลุ่มคลัง (โค้ดอยู่ในไฟล์ Delivery.gs)
  *   3. รอบทุก 5 นาทีเรียกงานตั้งเวลาของ Delivery
  *   4. คำสั่งที่ไม่รู้จักในกลุ่มคลัง ส่งให้ AI ตอบจากข้อมูลในชีต
+ *   5. (v1.2) รับการกดปุ่มบนการ์ด Flex ของงาน Delivery
  *
  * วิธีติดตั้ง: ดูไฟล์ README.md ในโฟลเดอร์เดียวกัน
  *
@@ -168,6 +169,17 @@ function handleEvent_(ev) {
   if (ev.type === 'unsend' && chatId) {
     var gu = registerGroup_(chatId, src.type);
     logRow_(chatId, gu.name, src.userId || '', '', 'ระบบ', 'ผู้ส่งยกเลิกข้อความ ' + ev.unsend.messageId, '', ev.unsend.messageId);
+    return;
+  }
+  // v1.2: มีคนกดปุ่มบนการ์ด Flex (งาน Delivery)
+  if (ev.type === 'postback' && chatId) {
+    var gp = registerGroup_(chatId, src.type);
+    var pname = displayName_(src, src.userId);
+    logRow_(chatId, gp.name, src.userId || '', pname, 'ปุ่ม', '[กดปุ่ม] ' + (ev.postback && ev.postback.data ? ev.postback.data : ''), '', '');
+    if (typeof deliveryPostback_ === 'function') {
+      try { var pr = deliveryPostback_(ev, gp, pname); if (pr && pr.length) reply_(ev.replyToken, pr); }
+      catch (err) { console.error('delivery postback: ' + err); }
+    }
     return;
   }
   if (ev.type !== 'message') return;

@@ -75,4 +75,69 @@ t('JST สแกนออกแต่ไม่มีรูป', () => {
   const out = ctx.dvJstNoPhoto_(rows, { '1278264': true }, '2026-12-14', P);
   assert.deepStrictEqual(out.map((r) => r.obj['เลขออเดอร์']), ['1278262']);
 });
+// ตรวจโครงสร้าง Flex ตามข้อกำหนดหลักของ LINE: ข้อความไม่ว่าง กล่องไม่ว่าง ป้ายปุ่มไม่เกิน 20 ตัว data ไม่เกิน 300
+function checkFlex(node, path) {
+  path = path || 'root';
+  if (Array.isArray(node)) return node.forEach((n, i) => checkFlex(n, path + '[' + i + ']'));
+  if (!node || typeof node !== 'object') return;
+  if (node.type === 'text') assert.ok(typeof node.text === 'string' && node.text.length > 0, 'ข้อความว่างที่ ' + path);
+  if (node.type === 'box') assert.ok(Array.isArray(node.contents) && node.contents.length > 0, 'กล่องว่างที่ ' + path);
+  if (node.type === 'button') {
+    assert.strictEqual(node.action.type, 'postback');
+    assert.ok(node.action.label.length > 0 && node.action.label.length <= 20, 'ป้ายปุ่มยาวเกินที่ ' + path);
+    assert.ok(node.action.data.length > 0 && node.action.data.length <= 300);
+    assert.ok(ctx.dvParsePb_(node.action.data), 'data ของปุ่มอ่านกลับไม่ได้ที่ ' + path);
+  }
+  if (node.type === 'carousel') assert.ok(node.contents.length >= 1 && node.contents.length <= 12);
+  Object.keys(node).forEach((k) => { if (typeof node[k] === 'object') checkFlex(node[k], path + '.' + k); });
+}
+const order = (over) => Object.assign({ 'เลขออเดอร์': '1225237', 'ชื่อลูกค้า': 'ร้านสุมาลี มิวสิค แอนด์ สปอร์ต', 'ชื่อขนส่ง': 'ช.รุ่งเรืองขนส่ง ชลบุรี สาย 4 081-344-8214', 'จำนวนกล่อง': '2', 'กล่องที่ถ่ายแล้ว': '1,2', 'สถานะงาน': 'รอบุ๊กรถ', 'คนบุ๊กรถ': '', 'สถานะ JST': '', 'เวลาส่ง': '' }, over || {});
+t('ข้อมูลปุ่ม', () => {
+  assert.deepStrictEqual(j(ctx.dvParsePb_(ctx.dvPb_('boxn', '1225237', 5))), { act: 'boxn', no: '1225237', arg: '5' });
+  assert.deepStrictEqual(j(ctx.dvParsePb_(ctx.dvPb_('list', ''))), { act: 'list', no: '', arg: '' });
+  assert.strictEqual(ctx.dvParsePb_('อย่างอื่น'), null);
+});
+t('การ์ดออเดอร์', () => {
+  const b = ctx.dvOrderBubble_(order(), '', null);
+  checkFlex(b);
+  const labels = JSON.stringify(b.footer);
+  ['แก้ไข', 'จัดส่งแล้ว', 'ยกเลิกเพื่อสร้างใหม่'].forEach((l) => assert.ok(labels.includes(l), 'ไม่มีปุ่ม ' + l));
+  // ออเดอร์ที่ข้อมูลว่างต้องไม่ทำให้การ์ดพัง
+  checkFlex(ctx.dvOrderBubble_(order({ 'ชื่อลูกค้า': '', 'ชื่อขนส่ง': '', 'จำนวนกล่อง': '', 'กล่องที่ถ่ายแล้ว': '' }), 'ไม่เห็นเลขกล่อง', null));
+  // ส่งแล้วต้องไม่มีปุ่ม
+  assert.strictEqual(ctx.dvOrderBubble_(order({ 'สถานะงาน': 'ส่งแล้ว' }), '', null).footer, undefined);
+  // งานค้างแสดงท้ายการ์ด และมีปุ่มดูทั้งหมด
+  const many = Array.from({ length: 7 }, (_, i) => ({ obj: order({ 'เลขออเดอร์': '13000' + i, 'สถานะงาน': 'รอบุ๊กรถ' }) }));
+  const wb = ctx.dvOrderBubble_(order(), '', many);
+  checkFlex(wb);
+  const txt = JSON.stringify(wb);
+  assert.ok(txt.includes('งานค้างก่อนหน้า 7 ออเดอร์') && txt.includes('และอีก 2 ออเดอร์') && txt.includes('ดูงานค้างทั้งหมด'));
+});
+t('การ์ดแก้ไขและเลือกจำนวนลัง', () => {
+  checkFlex(ctx.dvEditBubble_(order()));
+  const bp = ctx.dvBoxPickBubble_(order());
+  checkFlex(bp);
+  assert.strictEqual(JSON.stringify(bp).match(/"postback"/g).length, 10);
+});
+t('ผลของการกดปุ่ม', () => {
+  const now = '2026-12-15 14:30:00';
+  let p = ctx.dvPostbackPlan_('sent', order(), '', 'บุญ', now);
+  assert.strictEqual(p.update['สถานะงาน'], 'ส่งแล้ว'); assert.strictEqual(p.update['เวลาส่ง'], now); assert.strictEqual(p.update['คนบุ๊กรถ'], 'บุญ');
+  // กดซ้ำบนการ์ดเก่า ต้องไม่แก้อะไร
+  p = ctx.dvPostbackPlan_('sent', order({ 'สถานะงาน': 'ส่งแล้ว', 'เวลาส่ง': now }), '', 'โดม', now);
+  assert.strictEqual(p.update, undefined); assert.ok(p.text.includes('ปิดงานไปแล้ว'));
+  p = ctx.dvPostbackPlan_('cancelok', order({ 'สถานะงาน': 'ส่งแล้ว' }), '', 'โดม', now);
+  assert.strictEqual(p.update, undefined);
+  p = ctx.dvPostbackPlan_('sent', order({ 'สถานะงาน': 'ยกเลิก' }), '', 'โดม', now);
+  assert.strictEqual(p.update, undefined);
+  // แก้จำนวนลัง: ครบแล้วเลื่อนเป็นรอบุ๊กรถ
+  p = ctx.dvPostbackPlan_('boxn', order({ 'สถานะงาน': 'รอแพ็คครบ', 'จำนวนกล่อง': '5', 'กล่องที่ถ่ายแล้ว': '1,2' }), '2', 'บุญ', now);
+  assert.strictEqual(p.update['จำนวนกล่อง'], 2); assert.strictEqual(p.update['สถานะงาน'], 'รอบุ๊กรถ'); assert.strictEqual(p.note, '');
+  // แก้จำนวนลังเพิ่ม: กลับเป็นรอแพ็คครบ และบอกกล่องที่ขาด
+  p = ctx.dvPostbackPlan_('boxn', order(), '4', 'บุญ', now);
+  assert.strictEqual(p.update['สถานะงาน'], 'รอแพ็คครบ'); assert.ok(p.note.includes('3, 4'));
+  p = ctx.dvPostbackPlan_('cancelok', order(), '', 'บุญ', now);
+  assert.strictEqual(p.update['สถานะงาน'], 'ยกเลิก');
+  assert.strictEqual(ctx.dvPostbackPlan_('boxn', order(), '0', 'บุญ', now).update, undefined);
+});
 console.log('ผ่านทั้งหมด');

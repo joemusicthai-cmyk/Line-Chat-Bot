@@ -22,7 +22,7 @@ var DV = {
   SUMMARY_AT: '17:30',       // เวลาเขียนสรุปรายวัน
   SHEET_NAME: 'พี่อั้ม Delivery 2027',
   JST_FOLDER: '05_ไฟล์JSTจากJASPER',
-  ST: { PACKING: 'รอแพ็คครบ', WAIT_BOOK: 'รอบุ๊กรถ', BOOKED: 'บุ๊กรถแล้ว', SENT: 'ส่งแล้ว' },
+  ST: { PACKING: 'รอแพ็คครบ', WAIT_BOOK: 'รอบุ๊กรถ', BOOKED: 'บุ๊กรถแล้ว', SENT: 'ส่งแล้ว', CANCEL: 'ยกเลิก' },
   JST_PACKED: 'รอขนส่งสแกนรับ',
   JST_SENT: 'จัดส่งแล้ว'
 };
@@ -38,7 +38,8 @@ var DV_HEADERS = {
 
 var DV_HELP_ = [
   'คำสั่งงานจัดส่ง (ขึ้นต้นด้วย พี่อั้ม)',
-  '- ค้างส่ง: ดูออเดอร์ที่ยังไม่บุ๊กรถหรือยังไม่มี waybill',
+  '- ค้างส่ง: ดูการ์ดออเดอร์ที่ยังไม่ปิดงาน (มีปุ่ม แก้ไข จัดส่งแล้ว ยกเลิก)',
+  '- ขนส่ง 1256839 ชื่อขนส่ง: แก้ขนส่งของออเดอร์',
   '- บุ๊กแล้ว ทั้งหมด หรือ บุ๊กแล้ว 1256839 1256840: บันทึกว่าบุ๊กรถแล้ว',
   '- ส่งแล้ว 1256839: ปิดงานเอง (ใช้เมื่อพี่อั้มจับคู่ waybill ไม่ได้)',
   '- ยกเลิกส่ง 1256839: ย้อนสถานะกลับเป็นรอบุ๊กรถ',
@@ -202,14 +203,20 @@ function dvUpdate_(name, index, obj) {
   Object.keys(obj).forEach(function (k) { var c = head.indexOf(k); if (c >= 0) sh.getRange(index, c + 1).setValue(obj[k]); });
 }
 
-function dvFindOrder_(no) {
+/** แถวล่าสุดของออเดอร์นี้. ปกติข้ามรายการที่ยกเลิกแล้ว (เพื่อให้ถ่ายรูปใหม่แล้วสร้างรายการใหม่ได้) */
+function dvFindOrder_(no, includeCancelled) {
   var rows = dvRows_('Orders'), key = dvDigits_(no);
-  for (var i = rows.length - 1; i >= 0; i--) if (dvDigits_(rows[i].obj['เลขออเดอร์']) === key) return rows[i];
+  if (!key) return null;
+  for (var i = rows.length - 1; i >= 0; i--) {
+    if (dvDigits_(rows[i].obj['เลขออเดอร์']) !== key) continue;
+    if (rows[i].obj['สถานะงาน'] === DV.ST.CANCEL && !includeCancelled) return null;
+    return rows[i];
+  }
   return null;
 }
 
 function dvOpenOrders_() {
-  return dvRows_('Orders').filter(function (r) { return r.obj['สถานะงาน'] && r.obj['สถานะงาน'] !== DV.ST.SENT; });
+  return dvRows_('Orders').filter(function (r) { return r.obj['สถานะงาน'] && r.obj['สถานะงาน'] !== DV.ST.SENT && r.obj['สถานะงาน'] !== DV.ST.CANCEL; });
 }
 
 function dvMask_(text) {
@@ -300,7 +307,8 @@ function deliveryHandle_(ev, grp, name, link) {
     var cmd = parseCall_(msg);
     if (cmd === null) return null;
     var r = dvCommand_(cmd.trim(), name, src.userId || '');
-    return r ? { handled: true, replies: [dvSay_(r)] } : null;
+    if (!r) return null;
+    return { handled: true, replies: Array.isArray(r) ? r : [dvSay_(r)] };
   }
   return null;
 }
@@ -315,7 +323,15 @@ function dvHandleImage_(ev, name, link) {
   dvAppend_('Photos', { 'เวลา': now_(), 'คนส่ง': name, 'ประเภท': d.type || '', 'เลขออเดอร์': d.order_no || '', 'เลขกล่อง': d.box_index ? (d.box_index + '/' + (d.box_total || '?')) : '', 'ลิงก์รูป': link, 'ความมั่นใจ': d.confidence === undefined ? '' : d.confidence, 'ข้อความที่อ่านได้': dvMask_(JSON.stringify(d)) });
 
   var text = null;
-  if (d.type === 'label') text = dvOnLabel_(d, name);
+  if (d.type === 'label') {
+    var res = dvOnLabel_(d, name);
+    if (res && res.card) {
+      var card = null;
+      try { card = dvCardMessage_(res.card, res.note || '', true); } catch (e) { console.error('card: ' + e); }
+      return { replies: [card || dvSay_('Order ' + res.card + ' ' + (res.note || 'บันทึกแล้ว'))] };
+    }
+    text = res;
+  }
   else if (d.type === 'waybill') text = dvOnWaybill_(d, name, link, ev.source.userId || '');
   else if (d.type === 'lalamove') text = dvOnLalamove_();
   return text ? { replies: [dvSay_(text)] } : null;
@@ -338,8 +354,8 @@ function dvOnLabel_(d, name) {
         'คนหยิบ': d.picker || '', 'เวลาแพ็คเสร็จ': (total > 0 && !done) ? '' : now_(), 'เลข JST ออนไลน์': d.jst_online_no || '', 'หมายเหตุ': total ? '' : 'ไม่ทราบจำนวนกล่อง'
       });
       var warn = (prev && d.carrier && !dvSameName_(prev, d.carrier)) ? '\nสังเกต: ครั้งก่อนร้านนี้ส่ง ' + prev + ' แต่ใบนี้ระบุ ' + d.carrier + ' รบกวนเช็กอีกครั้ง' : '';
-      if (!total) out = 'รับ Order ' + no + ' ' + (d.customer || '') + ' แล้ว แต่ไม่เห็นเลขกล่องที่เขียนด้วยปากกา (เช่น 1/5)\nถ้ามีหลายกล่อง พิมพ์ "พี่อั้ม กล่อง ' + no + ' จำนวนกล่อง"' + warn;
-      else if (done) out = 'Order ' + no + ' ' + (d.customer || '') + ' ครบ ' + total + '/' + total + ' กล่อง' + (d.carrier ? ' ขนส่ง ' + d.carrier : '') + ' รอบุ๊กรถ' + warn;
+      if (!total) out = { card: no, note: ('ไม่เห็นเลขกล่องที่เขียนด้วยปากกา (เช่น 1/5) ถ้ามีหลายลัง กดแก้ไขเพื่อใส่จำนวนลัง' + warn).trim() };
+      else if (done) out = { card: no, note: warn.trim() };
       else out = warn ? ('รับ Order ' + no + ' กล่อง ' + first.list.join(',') + '/' + total + warn) : null;
       return;
     }
@@ -350,14 +366,14 @@ function dvOnLabel_(d, name) {
     var upd = { 'กล่องที่ถ่ายแล้ว': add.list.join(',') };
     if (total && !o['จำนวนกล่อง']) upd['จำนวนกล่อง'] = total;
     if (total && Number(o['จำนวนกล่อง']) && Number(o['จำนวนกล่อง']) !== total && Number(d.box_total)) {
-      out = 'Order ' + no + ' เลขจำนวนกล่องไม่ตรงกัน (เดิม ' + o['จำนวนกล่อง'] + ' ใบนี้เขียน ' + d.box_total + ') รบกวนเช็ก แล้วพิมพ์ "พี่อั้ม กล่อง ' + no + ' จำนวนที่ถูก"';
+      out = { card: no, note: 'เลขจำนวนกล่องไม่ตรงกัน (เดิม ' + o['จำนวนกล่อง'] + ' ใบนี้เขียน ' + d.box_total + ') กดแก้ไขเพื่อใส่จำนวนที่ถูก' };
       dvUpdate_('Orders', row.index, upd);
       return;
     }
     var miss = dvMissingBoxes_(add.list.join(','), total);
     if (total && !miss.length && o['สถานะงาน'] === DV.ST.PACKING) {
       upd['สถานะงาน'] = DV.ST.WAIT_BOOK; upd['เวลาแพ็คเสร็จ'] = now_();
-      out = 'Order ' + no + ' ' + o['ชื่อลูกค้า'] + ' ครบ ' + total + '/' + total + ' กล่อง' + (o['ชื่อขนส่ง'] ? ' ขนส่ง ' + o['ชื่อขนส่ง'] : '') + ' รอบุ๊กรถ';
+      out = { card: no, note: '' };
     }
     dvUpdate_('Orders', row.index, upd);
   });
@@ -401,7 +417,18 @@ function dvOnLalamove_() {
 function dvCommand_(c, name, userId) {
   var m;
   if (/^(ช่วยส่งของ|คำสั่งส่งของ)$/.test(c)) return DV_HELP_;
-  if (/^(งาน)?ค้างส่ง$/.test(c)) return dvOpenText_();
+  if (/^(งาน)?ค้างส่ง$/.test(c)) { try { return dvOpenMessages_(); } catch (e) { console.error('open cards: ' + e); return dvOpenText_(); } }
+  if (/^(งาน)?ค้างส่ง\s*ข้อความ$/.test(c)) return dvOpenText_();
+  if ((m = c.match(/^ขนส่ง\s*(\d{5,})\s+(.+)$/))) {
+    var msgC = 'ไม่พบออเดอร์ ' + m[1];
+    withLock_(function () {
+      var rc = dvFindOrder_(m[1]);
+      if (!rc) return;
+      dvUpdate_('Orders', rc.index, { 'ชื่อขนส่ง': m[2].trim(), 'หมายเหตุ': 'แก้ขนส่งโดย ' + name });
+      msgC = [dvCardMessage_(m[1], '', false)];
+    });
+    return msgC;
+  }
   if (/^(วันนี้)?แพ็ค(งาน)?(.*)กี่(ลัง|กล่อง)/.test(c) || /^แพ็คกี่ลัง$/.test(c)) return dvTodayText_();
 
   if ((m = c.match(/^(บุ๊ก|บุ๊ค|บุค|บุก)(รถ)?แล้ว\s*(.*)$/))) {
@@ -478,7 +505,7 @@ function dvOpenText_() {
 
 function dvTodayText_() {
   var today = dvToday_();
-  var rows = dvRows_('Orders').filter(function (r) { return r.obj['วันที่'] === today; });
+  var rows = dvRows_('Orders').filter(function (r) { return r.obj['วันที่'] === today && r.obj['สถานะงาน'] !== DV.ST.CANCEL; });
   if (!rows.length) return 'วันนี้ยังไม่มีออเดอร์ในระบบพี่อั้มครับ (นับจากรูป label ที่ส่งเข้ากลุ่ม)';
   var boxes = 0, unknown = 0;
   rows.forEach(function (r) { var n = Number(r.obj['จำนวนกล่อง']) || dvBoxList_(r.obj['กล่องที่ถ่ายแล้ว']).length; boxes += n; if (!Number(r.obj['จำนวนกล่อง'])) unknown++; });
@@ -504,6 +531,219 @@ function dvCarrierText_(q) {
   var hits = rows.filter(function (r) { return dvSameName_(r.obj['ชื่อขนส่ง'], q) || String(r.obj['ชื่อขนส่ง']).indexOf(q) >= 0; });
   if (!hits.length) return 'ไม่พบขนส่ง "' + q + '" ในรายชื่อครับ รบกวนถามแอดมินฝ่ายขาย';
   return hits.slice(0, 8).map(function (r) { return r.obj['ชื่อขนส่ง'] + (r.obj['สาย'] ? ' (' + r.obj['สาย'] + ')' : '') + ' โทร ' + (r.obj['เบอร์โทร'] || 'ไม่มีข้อมูล'); }).join('\n');
+}
+
+// ====================== การ์ด Flex และปุ่มกด (v1.2) ======================
+var DV_COLOR = { 'รอแพ็คครบ': '#B26A00', 'รอบุ๊กรถ': '#C62828', 'บุ๊กรถแล้ว': '#1565C0', 'ส่งแล้ว': '#2E7D32', 'ยกเลิก': '#616161' };
+
+function dvPb_(act, no, arg) { return 'dv|' + act + '|' + (no || '') + '|' + (arg === undefined ? '' : arg); }
+function dvParsePb_(data) {
+  var d = String(data || '').split('|');
+  return d[0] === 'dv' ? { act: d[1] || '', no: d[2] || '', arg: d[3] || '' } : null;
+}
+function dvTxt_(s, opt) {
+  var t = { type: 'text', text: String(s === null || s === undefined || s === '' ? '-' : s), size: 'sm', wrap: true };
+  Object.keys(opt || {}).forEach(function (k) { t[k] = opt[k]; });
+  return t;
+}
+function dvBtn_(label, data, style, displayText) {
+  var b = { type: 'button', height: 'sm', style: style || 'secondary',
+    action: { type: 'postback', label: String(label).substring(0, 20), data: String(data).substring(0, 300), displayText: String(displayText || label).substring(0, 300) } };
+  return b;
+}
+function dvRow_(label, value) {
+  return { type: 'box', layout: 'baseline', spacing: 'sm', contents: [dvTxt_(label, { color: '#888888', flex: 2, wrap: false }), dvTxt_(value, { flex: 5 })] };
+}
+function dvBoxLabel_(o) {
+  var n = dvBoxList_(o['กล่องที่ถ่ายแล้ว']).length;
+  return o['จำนวนกล่อง'] ? ('ถ่ายแล้ว ' + n + ' จาก ' + o['จำนวนกล่อง'] + ' กล่อง') : ('ถ่ายแล้ว ' + n + ' กล่อง (ยังไม่ทราบจำนวนรวม)');
+}
+
+/**
+ * การ์ดของออเดอร์เดียว. o = แถวจากแท็บ Orders, note = ข้อความเตือน (ไม่มีก็ได้)
+ * backlog = [{obj}] งานค้างอื่นที่จะแสดงท้ายการ์ด (ไม่มีก็ได้)
+ */
+function dvOrderBubble_(o, note, backlog) {
+  var no = o['เลขออเดอร์'], st = o['สถานะงาน'] || '-';
+  var body = [
+    dvRow_('ลูกค้า', o['ชื่อลูกค้า']),
+    dvRow_('กล่อง', dvBoxLabel_(o)),
+    dvRow_('ขนส่ง', o['ชื่อขนส่ง'])
+  ];
+  if (o['คนบุ๊กรถ']) body.push(dvRow_('คนบุ๊ก', o['คนบุ๊กรถ']));
+  if (o['สถานะ JST']) body.push(dvRow_('JST', o['สถานะ JST']));
+  if (note) body.push(dvTxt_(note, { color: '#C62828', margin: 'md' }));
+  if (backlog && backlog.length) {
+    body.push({ type: 'separator', margin: 'md' });
+    body.push(dvTxt_('งานค้างก่อนหน้า ' + backlog.length + ' ออเดอร์', { weight: 'bold', margin: 'md' }));
+    backlog.slice(0, 5).forEach(function (r) {
+      body.push(dvTxt_(r.obj['เลขออเดอร์'] + ' ' + r.obj['ชื่อลูกค้า'] + ' (' + r.obj['สถานะงาน'] + ')', { size: 'xs', color: '#555555' }));
+    });
+    if (backlog.length > 5) body.push(dvTxt_('และอีก ' + (backlog.length - 5) + ' ออเดอร์', { size: 'xs', color: '#888888' }));
+  }
+  var footer = [];
+  if (st !== DV.ST.SENT && st !== DV.ST.CANCEL) {
+    footer.push({ type: 'box', layout: 'horizontal', spacing: 'sm', contents: [
+      dvBtn_('แก้ไข', dvPb_('edit', no), 'secondary', 'แก้ไข Order ' + no),
+      dvBtn_('จัดส่งแล้ว', dvPb_('sent', no), 'primary', 'จัดส่งแล้ว Order ' + no)
+    ] });
+    footer.push(dvBtn_('ยกเลิกเพื่อสร้างใหม่', dvPb_('cancel', no), 'link', 'ยกเลิก Order ' + no));
+  }
+  if (backlog && backlog.length) footer.push(dvBtn_('ดูงานค้างทั้งหมด', dvPb_('list', ''), 'link', 'ดูงานค้างทั้งหมด'));
+  var bubble = {
+    type: 'bubble',
+    header: { type: 'box', layout: 'vertical', paddingAll: '12px', backgroundColor: DV_COLOR[st] || '#616161', contents: [
+      dvTxt_('Order ' + no, { color: '#FFFFFF', weight: 'bold', size: 'lg' }),
+      dvTxt_(st, { color: '#FFFFFF' })
+    ] },
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: body }
+  };
+  if (footer.length) bubble.footer = { type: 'box', layout: 'vertical', spacing: 'sm', contents: footer };
+  return bubble;
+}
+
+/** ห่อ bubble หรือ carousel เป็นข้อความ Flex และปิดชื่อ supplier ทุกจุด */
+function dvFlex_(alt, contents) {
+  var msg = { type: 'flex', altText: String(alt || 'งานจัดส่ง').substring(0, 380), contents: contents };
+  try { return JSON.parse(dvMask_(JSON.stringify(msg))); } catch (e) { return msg; }
+}
+
+/** การ์ดของออเดอร์ no พร้อมงานค้างอื่น (ถ้า withBacklog) คืนข้อความ Flex หรือ null */
+function dvCardMessage_(no, note, withBacklog) {
+  var row = dvFindOrder_(no, true);
+  if (!row) return null;
+  var backlog = withBacklog ? dvOpenOrders_().filter(function (r) { return dvDigits_(r.obj['เลขออเดอร์']) !== dvDigits_(no); }) : null;
+  return dvFlex_('Order ' + row.obj['เลขออเดอร์'] + ' ' + row.obj['ชื่อลูกค้า'] + ' ' + row.obj['สถานะงาน'] + (note ? ' ' + note : ''), dvOrderBubble_(row.obj, note, backlog));
+}
+
+/** การ์ดรวมงานค้าง (เลื่อนซ้ายขวา สูงสุด 10 ใบ) คืนรายการข้อความ */
+function dvOpenMessages_(title) {
+  var open = dvOpenOrders_();
+  if (!open.length) return [text_('ไม่มีงานจัดส่งค้างครับ')];
+  var order = [DV.ST.WAIT_BOOK, DV.ST.PACKING, DV.ST.BOOKED];
+  open.sort(function (a, b) { return order.indexOf(a.obj['สถานะงาน']) - order.indexOf(b.obj['สถานะงาน']); });
+  var head = (title || 'งานค้าง') + ' ' + open.length + ' ออเดอร์' + (open.length > 10 ? ' (แสดง 10 ใบแรก พิมพ์ "พี่อั้ม ค้างส่ง ข้อความ" เพื่อดูทั้งหมด)' : '');
+  return [text_(head), dvFlex_(head, { type: 'carousel', contents: open.slice(0, 10).map(function (r) { return dvOrderBubble_(r.obj, '', null); }) })];
+}
+
+function dvEditBubble_(o) {
+  var no = o['เลขออเดอร์'];
+  return { type: 'bubble',
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
+      dvTxt_('แก้ไข Order ' + no, { weight: 'bold', size: 'md' }),
+      dvTxt_(o['ชื่อลูกค้า']),
+      dvTxt_('ตอนนี้: ' + (o['จำนวนกล่อง'] || '?') + ' กล่อง ขนส่ง ' + (o['ชื่อขนส่ง'] || '-'), { color: '#555555' })
+    ] },
+    footer: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
+      dvBtn_('แก้จำนวนลัง', dvPb_('box', no), 'secondary', 'แก้จำนวนลัง Order ' + no),
+      dvBtn_('แก้ขนส่ง', dvPb_('car', no), 'secondary', 'แก้ขนส่ง Order ' + no)
+    ] } };
+}
+
+function dvBoxPickBubble_(o) {
+  var no = o['เลขออเดอร์'], rows = [];
+  for (var r = 0; r < 2; r++) {
+    var btns = [];
+    for (var i = 1; i <= 5; i++) { var n = r * 5 + i; btns.push(dvBtn_(String(n), dvPb_('boxn', no, n), 'secondary', 'Order ' + no + ' จำนวน ' + n + ' ลัง')); }
+    rows.push({ type: 'box', layout: 'horizontal', spacing: 'xs', contents: btns });
+  }
+  return { type: 'bubble',
+    body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
+      dvTxt_('Order ' + no + ' มีกี่ลัง', { weight: 'bold', size: 'md' }),
+      dvTxt_('เกิน 10 ลัง พิมพ์ "พี่อั้ม กล่อง ' + no + ' จำนวน"', { size: 'xs', color: '#888888' })
+    ] },
+    footer: { type: 'box', layout: 'vertical', spacing: 'xs', contents: rows } };
+}
+
+/** รายชื่อขนส่งให้เลือก: จากแท็บ Carriers ก่อน ถ้าว่างใช้ขนส่งที่เคยใช้ในแท็บ Orders */
+function dvCarrierChoices_() {
+  var seen = {}, out = [];
+  var add = function (n) { n = String(n || '').trim(); var k = dvNormName_(n); if (n && k && !seen[k] && !dvIsParcelCarrier_(n)) { seen[k] = true; out.push(n); } };
+  var orders = dvRows_('Orders');
+  for (var i = orders.length - 1; i >= 0 && out.length < 8; i--) add(orders[i].obj['ชื่อขนส่ง']);
+  dvRows_('Carriers').forEach(function (r) { if (out.length < 8) add(r.obj['ชื่อขนส่ง']); });
+  return out;
+}
+
+function dvCarrierPickBubble_(o) {
+  var no = o['เลขออเดอร์'], list = dvCarrierChoices_();
+  var token = Utilities.getUuid().substring(0, 8);
+  CacheService.getScriptCache().put('dvc_' + token, JSON.stringify(list), 3600);
+  var btns = list.map(function (n, i) { return dvBtn_(n, dvPb_('carn', no, token + ':' + i), 'secondary', 'Order ' + no + ' ขนส่ง ' + n); });
+  var body = [
+    dvTxt_('Order ' + no + ' ส่งขนส่งไหน', { weight: 'bold', size: 'md' }),
+    dvTxt_('ไม่มีในรายการ พิมพ์ "พี่อั้ม ขนส่ง ' + no + ' ชื่อขนส่ง"', { size: 'xs', color: '#888888' })
+  ];
+  var bubble = { type: 'bubble', body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: body } };
+  if (btns.length) bubble.footer = { type: 'box', layout: 'vertical', spacing: 'xs', contents: btns };
+  return bubble;
+}
+
+/** ผลของการกดปุ่ม แยกออกมาให้ทดสอบได้: คืน { update, text, card, extra } */
+function dvPostbackPlan_(act, o, arg, name, nowStr) {
+  var st = o['สถานะงาน'], no = o['เลขออเดอร์'];
+  if (st === DV.ST.CANCEL) return { text: 'Order ' + no + ' ถูกยกเลิกไปแล้วครับ ถ่ายรูป label ใหม่เพื่อสร้างรายการใหม่' };
+  if (st === DV.ST.SENT) return { text: 'Order ' + no + ' ปิดงานไปแล้วเมื่อ ' + (o['เวลาส่ง'] || '-') + ' ถ้าไม่ถูก พิมพ์ "พี่อั้ม ยกเลิกส่ง ' + no + '"' };
+  if (act === 'sent') return { update: { 'สถานะงาน': DV.ST.SENT, 'เวลาส่ง': nowStr, 'คนบุ๊กรถ': o['คนบุ๊กรถ'] || name, 'หมายเหตุ': 'กดจัดส่งแล้วโดย ' + name }, text: 'ปิดงาน Order ' + no + ' ' + o['ชื่อลูกค้า'] + ' โดย ' + name + '\nมี waybill ส่งรูปเข้ากลุ่มได้ครับ พี่อั้มจะแนบให้' };
+  if (act === 'boxn') {
+    var n = Number(arg);
+    if (!(n > 0)) return { text: 'จำนวนลังไม่ถูกต้องครับ' };
+    var upd = { 'จำนวนกล่อง': n, 'หมายเหตุ': 'แก้จำนวนลังโดย ' + name };
+    var miss = dvMissingBoxes_(o['กล่องที่ถ่ายแล้ว'], n);
+    if (st === DV.ST.PACKING && !miss.length) { upd['สถานะงาน'] = DV.ST.WAIT_BOOK; upd['เวลาแพ็คเสร็จ'] = nowStr; }
+    if (st === DV.ST.WAIT_BOOK && miss.length && dvBoxList_(o['กล่องที่ถ่ายแล้ว']).length) upd['สถานะงาน'] = DV.ST.PACKING;
+    return { update: upd, card: true, note: miss.length && dvBoxList_(o['กล่องที่ถ่ายแล้ว']).length ? 'ยังไม่เห็นรูปกล่องที่ ' + miss.join(', ') : '' };
+  }
+  if (act === 'cancelok') return { update: { 'สถานะงาน': DV.ST.CANCEL, 'หมายเหตุ': 'ยกเลิกโดย ' + name + ' ' + nowStr }, text: 'ยกเลิกรายการ Order ' + no + ' แล้ว โดย ' + name + '\nถ่ายรูป label ทุกกล่องส่งเข้ากลุ่มอีกครั้งเพื่อสร้างรายการใหม่' };
+  return null;
+}
+
+/** จุดเชื่อมจาก Code.gs เมื่อมีคนกดปุ่มบนการ์ด คืนรายการข้อความตอบ หรือ null ถ้าไม่ใช่ปุ่มของงานจัดส่ง */
+function deliveryPostback_(ev, grp, name) {
+  var p = dvParsePb_(ev.postback && ev.postback.data);
+  if (!p) return null;
+  if (!dvReady_() || grp.id !== PROP.getProperty('DELIVERY_GROUP_ID')) return [text_('ปุ่มนี้ใช้ได้ในกลุ่มคลังเท่านั้นครับ')];
+  if (p.act === 'list') return dvOpenMessages_();
+
+  var out = null;
+  withLock_(function () {
+    var row = dvFindOrder_(p.no, true);
+    if (!row) { out = [text_('ไม่พบ Order ' + p.no + ' ครับ')]; return; }
+    var o = row.obj, st = o['สถานะงาน'];
+    var closed = st === DV.ST.SENT || st === DV.ST.CANCEL;
+    if (!closed && p.act === 'edit') { out = [dvFlex_('แก้ไข Order ' + o['เลขออเดอร์'], dvEditBubble_(o))]; return; }
+    if (!closed && p.act === 'box') { out = [dvFlex_('เลือกจำนวนลัง Order ' + o['เลขออเดอร์'], dvBoxPickBubble_(o))]; return; }
+    if (!closed && p.act === 'car') { out = [dvFlex_('เลือกขนส่ง Order ' + o['เลขออเดอร์'], dvCarrierPickBubble_(o))]; return; }
+    if (!closed && p.act === 'cancel') {
+      out = [dvFlex_('ยืนยันยกเลิก Order ' + o['เลขออเดอร์'], { type: 'bubble',
+        body: { type: 'box', layout: 'vertical', spacing: 'sm', contents: [
+          dvTxt_('ยืนยันยกเลิก Order ' + o['เลขออเดอร์'], { weight: 'bold', size: 'md' }),
+          dvTxt_(o['ชื่อลูกค้า']),
+          dvTxt_('รายการนี้จะถูกปิด รูปที่ถ่ายไว้ไม่ถูกนับ ต้องถ่ายรูป label ใหม่เพื่อสร้างรายการใหม่', { color: '#555555' })
+        ] },
+        footer: { type: 'box', layout: 'vertical', contents: [dvBtn_('ยืนยันยกเลิก', dvPb_('cancelok', o['เลขออเดอร์']), 'primary', 'ยืนยันยกเลิก Order ' + o['เลขออเดอร์'])] } })];
+      return;
+    }
+    if (!closed && p.act === 'carn') {
+      var parts = String(p.arg).split(':'), raw = CacheService.getScriptCache().get('dvc_' + parts[0]);
+      var list = raw ? JSON.parse(raw) : null, pick = list ? list[Number(parts[1])] : null;
+      if (!pick) { out = [text_('รายการขนส่งหมดอายุแล้วครับ กดปุ่มแก้ไขบนการ์ดอีกครั้ง')]; return; }
+      dvUpdate_('Orders', row.index, { 'ชื่อขนส่ง': pick, 'หมายเหตุ': 'แก้ขนส่งโดย ' + name });
+      out = [dvCardMessage_(o['เลขออเดอร์'], '', false)];
+      return;
+    }
+    var plan = dvPostbackPlan_(p.act, o, p.arg, name, now_());
+    if (!plan) { out = [text_('พี่อั้มไม่รู้จักปุ่มนี้ครับ')]; return; }
+    if (plan.update) dvUpdate_('Orders', row.index, plan.update);
+    out = [];
+    if (plan.text) out.push(dvSay_(plan.text));
+    if (plan.card) out.push(dvCardMessage_(o['เลขออเดอร์'], plan.note || '', false));
+    if (p.act === 'sent' && plan.update) {
+      var left = dvOpenOrders_().length;
+      out.push(text_(left ? 'งานค้างเหลือ ' + left + ' ออเดอร์ พิมพ์ "พี่อั้ม ค้างส่ง" เพื่อดูการ์ด' : 'ไม่มีงานค้างแล้วครับ'));
+    }
+  });
+  return (out || []).filter(function (m) { return !!m; });
 }
 
 // ====================== AI ตอบคำถามจากชีต ======================
@@ -558,7 +798,7 @@ function dvJstGap_() {
   var asOf = PROP.getProperty('DV_JST_AS_OF') || '', today = dvToday_();
   if (asOf.substring(0, 10) !== today) return { rows: [], asOf: '' };
   var known = {};
-  dvRows_('Orders').forEach(function (r) { known[dvDigits_(r.obj['เลขออเดอร์'])] = true; });
+  dvRows_('Orders').forEach(function (r) { if (r.obj['สถานะงาน'] !== DV.ST.CANCEL) known[dvDigits_(r.obj['เลขออเดอร์'])] = true; });
   return { rows: dvJstNoPhoto_(dvRows_('JST_Import'), known, today, DV.JST_PACKED), asOf: asOf.substring(11) };
 }
 
@@ -577,14 +817,18 @@ function dvRemind_() {
   if (pack.length) t += '\nถ่ายรูปยังไม่ครบกล่อง\n' + pack.slice(0, 15).map(function (r) { return '- ' + dvLine_(r.obj); }).join('\n');
   if (gap.rows.length) t += '\nJST สแกนออกแล้ว แต่ยังไม่เห็นรูป label ในกลุ่ม (ข้อมูล JST ณ ' + gap.asOf + ' น.)\n' + gap.rows.slice(0, 15).map(function (r) { return '- ' + r.obj['เลขออเดอร์'] + ' ' + r.obj['ชื่อลูกค้า'] + ' ขนส่ง ' + r.obj['ขนส่ง']; }).join('\n') + '\nรบกวนถ่ายรูป label ทุกกล่องส่งเข้ากลุ่ม';
   if (open.length) t += '\nบุ๊กแล้วพิมพ์ "พี่อั้ม บุ๊กแล้ว ทั้งหมด"';
-  push_(gid, [dvSay_(t)]);
+  var msgs = [dvSay_(t)];
+  try {
+    if (open.length) msgs.push(dvFlex_('งานที่ยังไม่บุ๊กรถ ' + open.length + ' ออเดอร์', { type: 'carousel', contents: open.slice(0, 10).map(function (r) { return dvOrderBubble_(r.obj, '', null); }) }));
+  } catch (e) { console.error('remind cards: ' + e); }
+  push_(gid, msgs);
 }
 
 /** สรุปรายวันให้ทีม AI (เขียนไฟล์ ไม่ใช้โควตา LINE) */
 function dvDailySummary_() {
   var today = dvToday_(), all = dvRows_('Orders');
-  var todays = all.filter(function (r) { return r.obj['วันที่'] === today; });
-  var open = all.filter(function (r) { return r.obj['สถานะงาน'] && r.obj['สถานะงาน'] !== DV.ST.SENT; });
+  var todays = all.filter(function (r) { return r.obj['วันที่'] === today && r.obj['สถานะงาน'] !== DV.ST.CANCEL; });
+  var open = all.filter(function (r) { return r.obj['สถานะงาน'] && r.obj['สถานะงาน'] !== DV.ST.SENT && r.obj['สถานะงาน'] !== DV.ST.CANCEL; });
   var needJst = all.filter(function (r) { return r.obj['สถานะงาน'] === DV.ST.SENT && r.obj['สถานะ JST'] === DV.JST_PACKED; });
   var gap = { rows: [], asOf: '' };
   try { gap = dvJstGap_(); } catch (e) { console.error('jst gap: ' + e); }
